@@ -1,0 +1,1927 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mc: "1.21.10"
+            yarn: "1.21.10+build.3"
+            api: "0.138.3+1.21.10"
+          - mc: "1.21.11"
+            yarn: "1.21.11+build.4"
+            api: "0.141.1+1.21.11"
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.2.1"
+
+      - name: Buat source mod
+        env:
+          MC: ${{ matrix.mc }}
+          YARN: ${{ matrix.yarn }}
+          API: ${{ matrix.api }}
+        run: |
+          mkdir -p src/main/java/id/glass/tools src/main/java/id/glass/tools/mixin src/main/resources src/main/resources/assets/glasstools/lang
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'glasstools'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'fabric-loom' version '1.14-SNAPSHOT' }
+          version = "0.1.0+${project.mc}"
+          group = 'id.glass'
+          repositories {
+              mavenCentral()
+              maven { url = 'https://maven.maxhenkel.de/repository/public' }
+          }
+          dependencies {
+              include(implementation('javazoom:jlayer:1.0.1'))
+              compileOnly 'de.maxhenkel.voicechat:voicechat-api:2.6.0'
+              minecraft "com.mojang:minecraft:${project.mc}"
+              mappings "net.fabricmc:yarn:${project.yarn}:v2"
+              modImplementation "net.fabricmc:fabric-loader:0.18.4"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.api}"
+          }
+          tasks.withType(JavaCompile).configureEach {
+              options.release = 21
+              options.encoding = 'UTF-8'
+          }
+          EOF
+
+          cat > gradle.properties <<EOF
+          org.gradle.jvmargs=-Xmx3G
+          mc=$MC
+          yarn=$YARN
+          api=$API
+          EOF
+
+          cat > src/main/java/id/glass/tools/Config.java <<'EOF'
+          package id.glass.tools;
+
+          import com.google.gson.Gson;
+          import net.fabricmc.loader.api.FabricLoader;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.HashSet;
+          import java.util.Set;
+
+          public class Config {
+              private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("glasstools.json");
+              public Set<String> disabled = new HashSet<>();
+              public int hudX = 4, hudY = 4;
+              public int lungeWait = 2;
+              public int attackDelay = 12;
+              public boolean hideHead, hideChest, hideLegs, hideFeet, hideOthers, slim, musicToVoice;
+              public String cape = "", skin = "";
+              public int skinSize = 64, volume = 70, mapX = -1, mapY = 4, mapSize = 96;
+              public java.util.List<String> favorites = new java.util.ArrayList<>();
+              public java.util.List<Waypoint> waypoints = new java.util.ArrayList<>();
+
+              public static class Waypoint {
+                  public String name, dim;
+                  public int x, y, z, color;
+              }
+
+              public static Config load() {
+                  try {
+                      Config c = new Gson().fromJson(Files.readString(FILE), Config.class);
+                      return c != null ? c : new Config();
+                  } catch (Exception e) {
+                      return new Config();
+                  }
+              }
+
+              public void save() {
+                  try {
+                      Files.writeString(FILE, new Gson().toJson(this));
+                  } catch (Exception e) {
+                      System.err.println("GlassTools: gagal simpan config " + e);
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/Cosmetics.java <<'EOF'
+          package id.glass.tools;
+
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.texture.NativeImage;
+          import net.minecraft.client.texture.NativeImageBackedTexture;
+          import net.minecraft.entity.player.PlayerSkinType;
+          import net.minecraft.entity.player.SkinTextures;
+          import net.minecraft.util.AssetInfo;
+          import net.minecraft.util.Identifier;
+          import java.io.InputStream;
+          import java.net.URI;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.nio.file.StandardCopyOption;
+
+          public final class Cosmetics {
+              public static boolean skinLoaded, capeLoaded;
+
+              public static Path dir(String name) {
+                  Path p = FabricLoader.getInstance().getGameDir().resolve(name);
+                  try { Files.createDirectories(p); } catch (Exception e) { System.err.println("GlassTools: " + e); }
+                  return p;
+              }
+
+              public static Identifier id(boolean cape) {
+                  return Identifier.of("glasstools", "textures/custom/" + (cape ? "cape" : "skin") + ".png");
+              }
+
+              public static void load(boolean cape) {
+                  Config c = GlassTools.config;
+                  String name = cape ? c.cape : c.skin;
+                  if (cape) capeLoaded = false; else skinLoaded = false;
+                  if (name.isEmpty()) return;
+                  try (InputStream in = Files.newInputStream(dir(cape ? "capes" : "skins").resolve(name))) {
+                      NativeImage img = NativeImage.read(in);
+                      if (!cape) {
+                          if (img.getWidth() != img.getHeight() || img.getWidth() < 64) {
+                              img.close();
+                              Swaps.msg("Skin harus persegi, minimal 64x64");
+                              return;
+                          }
+                          img = resize(img, c.skinSize);
+                      }
+                      NativeImage ready = img;
+                      MinecraftClient.getInstance().getTextureManager()
+                              .registerTexture(id(cape), new NativeImageBackedTexture(() -> "glass_custom", ready));
+                      if (cape) capeLoaded = true; else skinLoaded = true;
+                  } catch (Exception e) {
+                      Swaps.msg("Gagal memuat PNG: " + e.getMessage());
+                  }
+              }
+
+              private static NativeImage resize(NativeImage src, int size) {
+                  if (src.getWidth() == size) return src;
+                  NativeImage out = new NativeImage(size, size, false);
+                  for (int x = 0; x < size; x++)
+                      for (int y = 0; y < size; y++)
+                          out.setColorArgb(x, y, src.getColorArgb(x * src.getWidth() / size, y * src.getHeight() / size));
+                  src.close();
+                  return out;
+              }
+
+              private static AssetInfo.TextureAssetInfo asset(boolean cape) {
+                  return new AssetInfo.TextureAssetInfo(Identifier.of("glasstools", "custom/" + (cape ? "cape" : "skin")));
+              }
+
+              public static SkinTextures apply(SkinTextures old) {
+                  boolean skin = skinLoaded && Feature.SKIN.on();
+                  boolean cape = capeLoaded && Feature.CAPE.on();
+                  if (!skin && !cape) return old;
+                  return SkinTextures.create(
+                          skin ? asset(false) : old.body(),
+                          cape ? asset(true) : old.cape(),
+                          cape ? asset(true) : old.elytra(),
+                          skin ? (GlassTools.config.slim ? PlayerSkinType.SLIM : PlayerSkinType.WIDE) : old.model());
+              }
+
+              public static void download(String url, Runnable done) {
+                  new Thread(() -> {
+                      try (InputStream in = URI.create(url.trim()).toURL().openStream()) {
+                          byte[] data = in.readNBytes(4_000_000);
+                          Files.write(dir("skins").resolve("url_" + System.currentTimeMillis() + ".png"), data);
+                          MinecraftClient.getInstance().execute(done);
+                      } catch (Exception e) {
+                          MinecraftClient.getInstance().execute(() -> Swaps.msg("Download gagal: " + e.getMessage()));
+                      }
+                  }).start();
+              }
+
+              /** Dialog pilih file, lalu salin ke folder. Jika dialog tak tersedia, buka foldernya. */
+              public static void upload(String folder, Runnable done) {
+                  new Thread(() -> {
+                      try {
+                          String file = org.lwjgl.util.tinyfd.TinyFileDialogs.tinyfd_openFileDialog(
+                                  "Pilih file", "", null, null, false);
+                          if (file == null) return;
+                          Path from = Path.of(file);
+                          Files.copy(from, dir(folder).resolve(from.getFileName()), StandardCopyOption.REPLACE_EXISTING);
+                          MinecraftClient.getInstance().execute(done);
+                      } catch (Throwable e) {
+                          net.minecraft.util.Util.getOperatingSystem().open(dir(folder));
+                      }
+                  }).start();
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/FastTrade.java <<'EOF'
+          package id.glass.tools;
+
+          import id.glass.tools.mixin.MerchantAccessor;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.screen.ingame.MerchantScreen;
+          import net.minecraft.network.packet.c2s.play.SelectMerchantTradeC2SPacket;
+          import net.minecraft.screen.slot.SlotActionType;
+
+          public final class FastTrade {
+              private static int left = 0, wait = 0;
+
+              public static void start() {
+                  left = 64;
+                  wait = 0;
+              }
+
+              public static void tick() {
+                  if (left <= 0) return;
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (!(mc.currentScreen instanceof MerchantScreen screen)) { left = 0; return; }
+                  if (--wait > 0) return;
+                  var handler = screen.getScreenHandler();
+                  int index = ((MerchantAccessor) screen).glass$index();
+                  var offers = handler.getRecipes();
+                  if (index < 0 || index >= offers.size() || offers.get(index).isDisabled()) { left = 0; return; }
+                  if (handler.getSlot(2).hasStack()) {
+                      mc.interactionManager.clickSlot(handler.syncId, 2, 0, SlotActionType.QUICK_MOVE, mc.player);
+                  }
+                  handler.setRecipeIndex(index);
+                  handler.switchTo(index);
+                  mc.getNetworkHandler().sendPacket(new SelectMerchantTradeC2SPacket(index));
+                  left--;
+                  wait = 4;
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/Feature.java <<'EOF'
+          package id.glass.tools;
+
+          public enum Feature {
+              SPEAR("Spear Swap", "Pindah ke spear (1.21.11)"),
+              ELYTRA("Elytra Swap", "Tukar elytra <-> chestplate"),
+              MACE("Mace Swap", "Mace/sword, axe, mace lain"),
+              LUNGE("Elytra Spear", "Lunge lalu pakai elytra lagi"),
+              FREELOOK("Freelook", "Lihat sekitar tanpa belok"),
+              FULLBRIGHT("Fullbright", "Terang di tempat gelap"),
+              XPBAR("Rainbow XP", "XP bar pelangi"),
+              TRADE("Fast Trading", "Tombol di layar villager"),
+              FPS("FPS HUD", "Tampilkan FPS"),
+              FREECAM("Freecam", "Kamera bebas"),
+              CLEARFOG("ClearFog", "Hilangkan kabut"),
+              ARMOR("Invisible Armor", "Sembunyikan armor"),
+              CAPE("Custom Cape", "Cape PNG (hanya kamu yg lihat)"),
+              SKIN("Custom Skin", "Skin PNG (hanya kamu yg lihat)"),
+              OUTLINE("Rainbow Outline", "Garis block pelangi"),
+              JADE("Jade", "Info block/mob dibidik"),
+              JEI("JEI", "Daftar resep vanilla"),
+              MINIMAP("Minimap", "Peta kecil dan peta besar"),
+              WAYPOINT("Waypoint", "Penanda lokasi"),
+              MUSIC("Pemutar Musik", "MP3 dari folder music");
+
+              public final String title, info;
+
+              Feature(String title, String info) {
+                  this.title = title;
+                  this.info = info;
+              }
+
+              public boolean on() {
+                  return !GlassTools.config.disabled.contains(name());
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/FileScreen.java <<'EOF'
+          package id.glass.tools;
+
+          import net.minecraft.client.gl.RenderPipelines;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.widget.TextFieldWidget;
+          import net.minecraft.text.Text;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.List;
+
+          /** Cape, skin, dan musik: preview di kiri, daftar di kanan. */
+          public class FileScreen extends GlassScreen {
+              public enum Kind { CAPE, SKIN, MUSIC }
+
+              private final Kind kind;
+              private final String folder, ext;
+              private List<String> files = List.of();
+              private TextFieldWidget field;
+
+              public FileScreen(Kind kind) {
+                  super(kind.name());
+                  this.kind = kind;
+                  folder = kind == Kind.CAPE ? "capes" : kind == Kind.SKIN ? "skins" : "music";
+                  ext = kind == Kind.MUSIC ? ".mp3" : ".png";
+              }
+
+              @Override
+              protected void init() {
+                  reload();
+                  if (kind == Kind.CAPE) return;
+                  field = new TextFieldWidget(textRenderer, 134, 28, width - 190, 16, Text.literal("input"));
+                  field.setMaxLength(500);
+                  field.setPlaceholder(Text.literal(kind == Kind.SKIN ? "URL skin (.png)" : "Cari lagu..."));
+                  addDrawableChild(field);
+              }
+
+              private void reload() {
+                  try (var s = Files.list(Cosmetics.dir(folder))) {
+                      files = s.map(p -> p.getFileName().toString())
+                              .filter(n -> n.toLowerCase().endsWith(ext)).sorted().toList();
+                  } catch (Exception e) {
+                      files = List.of();
+                  }
+              }
+
+              private void choose(String name) {
+                  Config c = GlassTools.config;
+                  if (kind == Kind.MUSIC) { Music.play(name); return; }
+                  if (kind == Kind.CAPE) c.cape = name; else c.skin = name;
+                  c.save();
+                  Cosmetics.load(kind == Kind.CAPE);
+              }
+
+              private void part(DrawContext c, boolean cape, int x, int y, int u, int v, int w, int h, int k) {
+                  c.drawTexture(RenderPipelines.GUI_TEXTURED, Cosmetics.id(cape), x, y, u, v,
+                          w * k, h * k, w, h, 64, cape ? 32 : 64);
+              }
+
+              private void preview(DrawContext c, int mx, int my) {
+                  Config cfg = GlassTools.config;
+                  if (kind == Kind.CAPE && Cosmetics.capeLoaded) {
+                      part(c, true, 36, 50, 1, 1, 10, 16, 6);
+                  } else if (kind == Kind.SKIN && Cosmetics.skinLoaded) {
+                      int k = 4, x = 40, y = 50, arm = cfg.slim ? 3 : 4;
+                      part(c, false, x + 4 * k, y, 8, 8, 8, 8, k);
+                      part(c, false, x + 4 * k, y + 8 * k, 20, 20, 8, 12, k);
+                      part(c, false, x + (4 - arm) * k, y + 8 * k, 44, 20, arm, 12, k);
+                      part(c, false, x + 12 * k, y + 8 * k, 36, 52, arm, 12, k);
+                      part(c, false, x + 4 * k, y + 20 * k, 4, 20, 4, 12, k);
+                      part(c, false, x + 8 * k, y + 20 * k, 20, 52, 4, 12, k);
+                  } else if (kind == Kind.MUSIC) {
+                      label(c, textRenderer.trimToWidth(Music.playing.isEmpty() ? "Berhenti" : Music.playing, 108), 16, 50, 0xFF9FE8FF);
+                      label(c, "Volume " + cfg.volume + "%", 16, 66, 0xFFFFFFFF);
+                      button(c, "-", 16, 80, 52, mx, my, () -> volume(-10));
+                      button(c, "+", 72, 80, 52, mx, my, () -> volume(10));
+                      button(c, "Stop", 16, 100, 108, mx, my, Music::stop);
+                      button(c, "Voice chat: " + (cfg.musicToVoice ? "ON" : "OFF"), 16, 120, 108, mx, my, () -> {
+                          cfg.musicToVoice = !cfg.musicToVoice;
+                          Music.VOICE.clear();
+                          cfg.save();
+                      });
+                  }
+              }
+
+              private void volume(int d) {
+                  Config c = GlassTools.config;
+                  c.volume = Math.max(0, Math.min(100, c.volume + d));
+                  c.save();
+              }
+
+              @Override
+              protected void draw(DrawContext c, int mx, int my) {
+                  Config cfg = GlassTools.config;
+                  glass(c, 8, 8, 120, height - 16, 0x70101828);
+                  glass(c, 132, 8, width - 140, height - 16, 0x70101828);
+                  label(c, kind.name(), 16, 16, 0xFFFFFFFF);
+                  preview(c, mx, my);
+                  button(c, "Upload file", 134, 10, 80, mx, my, () -> Cosmetics.upload(folder, this::reload));
+                  button(c, "Refresh", 218, 10, 56, mx, my, this::reload);
+                  if (kind == Kind.SKIN) {
+                      button(c, "Get", width - 52, 28, 40, mx, my, () -> Cosmetics.download(field.getText(), this::reload));
+                      button(c, cfg.skinSize + "px", 16, height - 46, 52, mx, my, () -> {
+                          cfg.skinSize = cfg.skinSize >= 512 ? 64 : cfg.skinSize * 2;
+                          cfg.save();
+                          Cosmetics.load(false);
+                      });
+                      button(c, cfg.slim ? "Slim" : "Wide", 72, height - 46, 52, mx, my, () -> {
+                          cfg.slim = !cfg.slim;
+                          cfg.save();
+                      });
+                  }
+                  if (kind != Kind.MUSIC) {
+                      button(c, "Lepas", 16, height - 28, 108, mx, my, () -> choose(""));
+                  }
+                  String query = kind == Kind.MUSIC && field != null ? field.getText().toLowerCase() : "";
+                  List<String> shown = files.stream().filter(n -> n.toLowerCase().contains(query))
+                          .sorted((a, b) -> Boolean.compare(cfg.favorites.contains(b), cfg.favorites.contains(a))).toList();
+                  int rows = Math.max(1, (height - 62) / 18);
+                  scroll = Math.min(scroll, Math.max(0, shown.size() - rows));
+                  int y = 48;
+                  for (int i = scroll; i < shown.size() && i < scroll + rows; i++, y += 18) {
+                      String name = shown.get(i);
+                      int x = 136;
+                      if (kind == Kind.MUSIC) {
+                          boolean fav = cfg.favorites.contains(name);
+                          button(c, "", x, y, 18, mx, my, () -> {
+                              if (!cfg.favorites.remove(name)) cfg.favorites.add(name);
+                              cfg.save();
+                          });
+                          label(c, "★", x + 5, y + 4, fav ? 0xFFFFD700 : 0xFF808890);
+                          x += 22;
+                      }
+                      button(c, name, x, y, width - 12 - x, mx, my, () -> choose(name));
+                  }
+                  if (files.isEmpty()) label(c, "Folder " + folder + " masih kosong", 140, 52, 0xFFB0B8C8);
+              }
+
+              @Override
+              public void onFilesDropped(List<Path> paths) {
+                  for (Path p : paths) {
+                      try {
+                          Files.copy(p, Cosmetics.dir(folder).resolve(p.getFileName()),
+                                  java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                      } catch (Exception e) {
+                          Swaps.msg("Gagal menyalin file");
+                      }
+                  }
+                  reload();
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/Freecam.java <<'EOF'
+          package id.glass.tools;
+
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.option.Perspective;
+          import net.minecraft.util.hit.BlockHitResult;
+          import net.minecraft.util.math.BlockPos;
+          import net.minecraft.util.math.Direction;
+          import net.minecraft.util.math.Vec3d;
+          import net.minecraft.world.RaycastContext;
+
+          public final class Freecam {
+              public static boolean active;
+              public static Vec3d pos = Vec3d.ZERO;
+              private static Perspective before;
+              private static long last;
+
+              public static void toggle() {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (active) { stop(); return; }
+                  if (GlassTools.freelook) GlassTools.stopFreelook();
+                  pos = mc.player.getCameraPosVec(1f);
+                  GlassTools.lookYaw = mc.player.getYaw();
+                  GlassTools.lookPitch = mc.player.getPitch();
+                  before = mc.options.getPerspective();
+                  mc.options.setPerspective(Perspective.THIRD_PERSON_BACK);
+                  last = System.nanoTime();
+                  active = true;
+              }
+
+              public static void stop() {
+                  if (!active) return;
+                  active = false;
+                  MinecraftClient.getInstance().options.setPerspective(before);
+              }
+
+              public static Vec3d move() {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  long now = System.nanoTime();
+                  double dt = Math.min(0.1, (now - last) / 1e9);
+                  last = now;
+                  if (mc.currentScreen != null) return pos;
+                  var o = mc.options;
+                  double f = (o.forwardKey.isPressed() ? 1 : 0) - (o.backKey.isPressed() ? 1 : 0);
+                  double s = (o.leftKey.isPressed() ? 1 : 0) - (o.rightKey.isPressed() ? 1 : 0);
+                  double u = (o.jumpKey.isPressed() ? 1 : 0) - (o.sneakKey.isPressed() ? 1 : 0);
+                  double yaw = Math.toRadians(GlassTools.lookYaw);
+                  double speed = (o.sprintKey.isPressed() ? 24 : 10) * dt;
+                  pos = pos.add((-Math.sin(yaw) * f + Math.cos(yaw) * s) * speed, u * speed,
+                          (Math.cos(yaw) * f + Math.sin(yaw) * s) * speed);
+                  return pos;
+              }
+
+              /** Target dari kamera, tetapi hanya dalam jangkauan badan agar diterima server. */
+              public static void target() {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (mc.player == null || mc.world == null) return;
+                  Vec3d dir = Vec3d.fromPolar(GlassTools.lookPitch, GlassTools.lookYaw);
+                  BlockHitResult hit = mc.world.raycast(new RaycastContext(pos, pos.add(dir.multiply(8)),
+                          RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, mc.player));
+                  double reach = mc.player.getBlockInteractionRange();
+                  boolean ok = hit.getPos().squaredDistanceTo(mc.player.getCameraPosVec(1f)) <= reach * reach;
+                  mc.crosshairTarget = ok ? hit
+                          : BlockHitResult.createMissed(hit.getPos(), Direction.UP, BlockPos.ofFloored(hit.getPos()));
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/GlassScreen.java <<'EOF'
+          package id.glass.tools;
+
+          import net.minecraft.client.gui.Click;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.text.Text;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /** Dasar layar bergaya kaca dengan tombol sederhana. */
+          abstract class GlassScreen extends Screen {
+              private record Hit(int x, int y, int w, int h, Runnable action) {}
+
+              private final List<Hit> hits = new ArrayList<>();
+              protected int scroll;
+
+              GlassScreen(String title) {
+                  super(Text.literal(title));
+              }
+
+              @Override
+              public boolean shouldPause() {
+                  return false;
+              }
+
+              protected void glass(DrawContext c, int x, int y, int w, int h, int color) {
+                  c.fill(x + 2, y, x + w - 2, y + h, color);
+                  c.fill(x, y + 2, x + 2, y + h - 2, color);
+                  c.fill(x + w - 2, y + 2, x + w, y + h - 2, color);
+                  c.fill(x + 3, y, x + w - 3, y + 1, 0x70FFFFFF);
+              }
+
+              protected void label(DrawContext c, String s, int x, int y, int color) {
+                  c.drawTextWithShadow(textRenderer, s, x, y, color);
+              }
+
+              protected void hit(int x, int y, int w, int h, Runnable action) {
+                  hits.add(new Hit(x, y, w, h, action));
+              }
+
+              protected void button(DrawContext c, String s, int x, int y, int w, int mx, int my, Runnable action) {
+                  boolean hover = mx >= x && mx < x + w && my >= y && my < y + 16;
+                  glass(c, x, y, w, 16, hover ? 0x70FFFFFF : 0x38FFFFFF);
+                  c.drawCenteredTextWithShadow(textRenderer, textRenderer.trimToWidth(s, w - 4), x + w / 2, y + 4, 0xFFFFFFFF);
+                  hit(x, y, w, 16, action);
+              }
+
+              @Override
+              public void render(DrawContext c, int mx, int my, float delta) {
+                  hits.clear();
+                  draw(c, mx, my);
+                  super.render(c, mx, my, delta);
+              }
+
+              protected abstract void draw(DrawContext c, int mx, int my);
+
+              @Override
+              public boolean mouseClicked(Click click, boolean doubled) {
+                  for (Hit h : List.copyOf(hits)) {
+                      if (click.x() >= h.x && click.x() < h.x + h.w && click.y() >= h.y && click.y() < h.y + h.h) {
+                          h.action.run();
+                          return true;
+                      }
+                  }
+                  return super.mouseClicked(click, doubled);
+              }
+
+              @Override
+              public boolean mouseScrolled(double x, double y, double horizontal, double vertical) {
+                  scroll = Math.max(0, scroll - (int) Math.signum(vertical));
+                  return true;
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/GlassTools.java <<'EOF'
+          package id.glass.tools;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+          import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
+          import net.fabricmc.fabric.api.client.screen.v1.Screens;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.ingame.MerchantScreen;
+          import net.minecraft.client.gui.widget.ButtonWidget;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.option.Perspective;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.entity.effect.StatusEffectInstance;
+          import net.minecraft.entity.effect.StatusEffects;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Identifier;
+          import org.lwjgl.glfw.GLFW;
+          import java.util.LinkedHashMap;
+          import java.util.Map;
+
+          public class GlassTools implements ClientModInitializer {
+              public static Config config;
+              public static boolean freelook;
+              public static float lookYaw, lookPitch;
+              private static Perspective before;
+              private static final MapView MINIMAP = new MapView("mini", 96);
+              private Object world;
+
+              public static final Map<KeyBinding, Feature> KEYS = new LinkedHashMap<>();
+              public static final Map<KeyBinding, Runnable> ACTIONS = new LinkedHashMap<>();
+              public static KeyBinding menuKey;
+
+              @Override
+              public void onInitializeClient() {
+                  config = Config.load();
+                  var category = KeyBinding.Category.create(Identifier.of("glasstools", "main"));
+                  menuKey = key("menu", GLFW.GLFW_KEY_U, category);
+                  bind("spear", GLFW.GLFW_KEY_F, category, Feature.SPEAR, Swaps::spear);
+                  bind("elytra", GLFW.GLFW_KEY_R, category, Feature.ELYTRA, Swaps::elytra);
+                  bind("mace", GLFW.GLFW_KEY_5, category, Feature.MACE, Swaps::maceOrSword);
+                  bind("axe", GLFW.GLFW_KEY_6, category, Feature.MACE, Swaps::axe);
+                  bind("nextmace", GLFW.GLFW_KEY_7, category, Feature.MACE, Swaps::nextMace);
+                  bind("lunge", GLFW.GLFW_KEY_O, category, Feature.LUNGE, Swaps::startLunge);
+                  bind("freelook", GLFW.GLFW_KEY_Z, category, Feature.FREELOOK, GlassTools::toggleFreelook);
+                  bind("fullbright", GLFW.GLFW_KEY_K, category, Feature.FULLBRIGHT, () -> toggle(Feature.FULLBRIGHT));
+
+                  bind("freecam", GLFW.GLFW_KEY_J, category, Feature.FREECAM, Freecam::toggle);
+                  bind("jei", GLFW.GLFW_KEY_I, category, Feature.JEI, () -> open(new RecipeScreen()));
+                  bind("map", GLFW.GLFW_KEY_M, category, Feature.MINIMAP, () -> open(new WorldScreens.Map()));
+                  bind("waypoint", GLFW.GLFW_KEY_B, category, Feature.WAYPOINT, Waypoints::add);
+                  net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents.CLIENT_STARTED.register(mc -> {
+                      for (String d : new String[]{"capes", "skins", "music"}) Cosmetics.dir(d);
+                      Cosmetics.load(true);
+                      Cosmetics.load(false);
+                  });
+
+                  ClientTickEvents.END_CLIENT_TICK.register(this::tick);
+                  HudElementRegistry.addLast(Identifier.of("glasstools", "hud"), (ctx, counter) -> hud(ctx, counter.getTickProgress(false)));
+
+                  ScreenEvents.AFTER_INIT.register((client, screen, w, h) -> {
+                      if (screen instanceof MerchantScreen && Feature.TRADE.on()) {
+                          Screens.getButtons(screen).add(ButtonWidget
+                                  .builder(Text.literal("Fast Trade"), b -> FastTrade.start())
+                                  .dimensions(w / 2 - 40, Math.max(2, h / 2 - 108), 80, 20)
+                                  .build());
+                      }
+                  });
+              }
+
+              private static void open(net.minecraft.client.gui.screen.Screen screen) {
+                  MinecraftClient.getInstance().setScreen(screen);
+              }
+
+              public static int rainbow(float offset) {
+                  float hue = (System.currentTimeMillis() % 4000) / 4000f + offset;
+                  return 0xFF000000 | java.awt.Color.HSBtoRGB(hue, 0.85f, 1f);
+              }
+
+              private static KeyBinding key(String name, int code, KeyBinding.Category category) {
+                  return KeyBindingHelper.registerKeyBinding(
+                          new KeyBinding("key.glasstools." + name, InputUtil.Type.KEYSYM, code, category));
+              }
+
+              private static void bind(String name, int code, KeyBinding.Category c, Feature f, Runnable action) {
+                  KeyBinding k = key(name, code, c);
+                  KEYS.put(k, f);
+                  ACTIONS.put(k, action);
+              }
+
+              public static void toggle(Feature f) {
+                  if (!config.disabled.remove(f.name())) config.disabled.add(f.name());
+                  config.save();
+                  Swaps.msg(f.title + (f.on() ? ": ON" : ": OFF"));
+              }
+
+              private static void toggleFreelook() {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (freelook) { stopFreelook(); return; }
+                  Freecam.stop();
+                  lookYaw = mc.player.getYaw();
+                  lookPitch = mc.player.getPitch();
+                  before = mc.options.getPerspective();
+                  mc.options.setPerspective(Perspective.THIRD_PERSON_BACK);
+                  freelook = true;
+              }
+
+              public static void stopFreelook() {
+                  freelook = false;
+                  if (before != null) MinecraftClient.getInstance().options.setPerspective(before);
+              }
+
+              private void tick(MinecraftClient mc) {
+                  if (mc.player == null) {
+                      if (freelook) stopFreelook();
+                      Freecam.stop();
+                      return;
+                  }
+                  while (menuKey.wasPressed()) mc.setScreen(new MenuScreen());
+                  KEYS.forEach((k, f) -> {
+                      while (k.wasPressed()) {
+                          // tombol fullbright selalu aktif karena dialah saklarnya
+                          if (f.on() || f == Feature.FULLBRIGHT) ACTIONS.get(k).run();
+                      }
+                  });
+                  if (freelook && !Feature.FREELOOK.on()) stopFreelook();
+
+                  var night = mc.player.getStatusEffect(StatusEffects.NIGHT_VISION);
+                  if (Feature.FULLBRIGHT.on()) {
+                      if (night == null) mc.player.addStatusEffect(new StatusEffectInstance(
+                              StatusEffects.NIGHT_VISION, StatusEffectInstance.INFINITE, 0, false, false, false));
+                  } else if (night != null && night.isInfinite() && !night.shouldShowIcon()) {
+                      mc.player.removeStatusEffect(StatusEffects.NIGHT_VISION);
+                  }
+                  if (Freecam.active && (!Feature.FREECAM.on() || world != mc.world || !mc.player.isAlive()
+                          || mc.player.hurtTime > 0)) Freecam.stop();
+                  world = mc.world;
+                  if (!Feature.MUSIC.on() && !Music.playing.isEmpty()) Music.stop();
+                  Swaps.tick();
+                  FastTrade.tick();
+              }
+
+              private static void hud(DrawContext ctx, float tick) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (mc.player == null || mc.options.hudHidden) return;
+                  if (Feature.WAYPOINT.on()) Waypoints.hud(ctx, tick);
+                  if (Feature.MINIMAP.on() && mc.currentScreen == null) {
+                      int mapX = config.mapX < 0 ? ctx.getScaledWindowWidth() - config.mapSize - 4 : config.mapX;
+                      MINIMAP.draw(ctx, mapX, config.mapY, config.mapSize, 1);
+                  }
+                  if (Feature.JADE.on()) jade(ctx, mc);
+                  if (Feature.FPS.on()) {
+                      String text = mc.getCurrentFps() + " FPS";
+                      int x = config.hudX, y = config.hudY;
+                      ctx.fill(x, y, x + mc.textRenderer.getWidth(text) + 8, y + 14, 0x70101828);
+                      ctx.drawTextWithShadow(mc.textRenderer, text, x + 4, y + 3, 0xFFFFFFFF);
+                  }
+                  if (Feature.XPBAR.on() && !mc.player.isCreative() && !mc.player.isSpectator()) {
+                      int x = ctx.getScaledWindowWidth() / 2 - 91;
+                      int y = ctx.getScaledWindowHeight() - 29;
+                      int width = (int) (mc.player.experienceProgress * 182);
+                      long time = System.currentTimeMillis() % 3000;
+                      for (int i = 0; i < width; i++) {
+                          float hue = (i / 182f + time / 3000f) % 1f;
+                          int color = 0xFF000000 | java.awt.Color.HSBtoRGB(hue, 0.85f, 1f);
+                          ctx.fill(x + i, y + 1, x + i + 1, y + 4, color);
+                      }
+                  }
+              }
+
+              private static void jade(DrawContext ctx, MinecraftClient mc) {
+                  String name = null, extra = "";
+                  var icon = net.minecraft.item.ItemStack.EMPTY;
+                  if (mc.crosshairTarget instanceof net.minecraft.util.hit.BlockHitResult hit
+                          && hit.getType() == net.minecraft.util.hit.HitResult.Type.BLOCK) {
+                      var block = mc.world.getBlockState(hit.getBlockPos()).getBlock();
+                      name = block.getName().getString();
+                      extra = net.minecraft.registry.Registries.BLOCK.getId(block).getNamespace();
+                      icon = new net.minecraft.item.ItemStack(block.asItem());
+                  } else if (mc.crosshairTarget instanceof net.minecraft.util.hit.EntityHitResult hit) {
+                      var e = hit.getEntity();
+                      name = e.getDisplayName().getString();
+                      if (e instanceof net.minecraft.entity.LivingEntity living)
+                          extra = "HP " + (int) living.getHealth() + "/" + (int) living.getMaxHealth();
+                  }
+                  if (name == null) return;
+                  int w = Math.max(mc.textRenderer.getWidth(name), mc.textRenderer.getWidth(extra)) + 32;
+                  int x = (ctx.getScaledWindowWidth() - w) / 2;
+                  ctx.fill(x, 4, x + w, 30, 0x90101828);
+                  ctx.fill(x, 4, x + w, 5, 0x80FFFFFF);
+                  if (!icon.isEmpty()) ctx.drawItem(icon, x + 5, 9);
+                  ctx.drawTextWithShadow(mc.textRenderer, name, x + 26, 8, 0xFFFFFFFF);
+                  ctx.drawTextWithShadow(mc.textRenderer, extra, x + 26, 19, 0xFF9FB8D0);
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/MapView.java <<'EOF'
+          package id.glass.tools;
+
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gl.RenderPipelines;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.texture.NativeImage;
+          import net.minecraft.client.texture.NativeImageBackedTexture;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.entity.ItemEntity;
+          import net.minecraft.entity.mob.MobEntity;
+          import net.minecraft.entity.mob.Monster;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.util.Identifier;
+          import net.minecraft.util.math.BlockPos;
+          import net.minecraft.world.Heightmap;
+
+          /** Peta dari chunk yang sedang dimuat. Digambar ke tekstur, jadi ringan. */
+          public final class MapView {
+              private final Identifier id;
+              private final int size;
+              private NativeImageBackedTexture texture;
+              private long updated;
+              private int lastScale;
+
+              public MapView(String name, int size) {
+                  this.id = Identifier.of("glasstools", "map/" + name);
+                  this.size = size;
+              }
+
+              private void refresh(MinecraftClient mc, int scale) {
+                  if (texture == null) {
+                      texture = new NativeImageBackedTexture(() -> "glass_map", new NativeImage(size, size, false));
+                      mc.getTextureManager().registerTexture(id, texture);
+                  }
+                  if (System.currentTimeMillis() - updated < 750 && scale == lastScale) return;
+                  updated = System.currentTimeMillis();
+                  lastScale = scale;
+                  NativeImage img = texture.getImage();
+                  BlockPos.Mutable pos = new BlockPos.Mutable();
+                  int px = mc.player.getBlockX(), pz = mc.player.getBlockZ();
+                  for (int x = 0; x < size; x++) {
+                      int north = Integer.MIN_VALUE;
+                      for (int y = -1; y < size; y++) {
+                          int wx = px + (x - size / 2) * scale, wz = pz + (y - size / 2) * scale;
+                          int top = mc.world.getTopY(Heightmap.Type.WORLD_SURFACE, wx, wz) - 1;
+                          if (y >= 0) {
+                              pos.set(wx, top, wz);
+                              int rgb = mc.world.getBlockState(pos).getMapColor(mc.world, pos).color;
+                              int shade = top > north ? 255 : top < north ? 185 : 220;
+                              int r = (rgb >> 16 & 255) * shade / 255, g = (rgb >> 8 & 255) * shade / 255,
+                                      b = (rgb & 255) * shade / 255;
+                              img.setColorArgb(x, y, 0xFF000000 | r << 16 | g << 8 | b);
+                          }
+                          north = top;
+                      }
+                  }
+                  texture.upload();
+              }
+
+              public void draw(DrawContext c, int x, int y, int view, int scale) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  refresh(mc, scale);
+                  c.fill(x - 2, y - 2, x + view + 2, y + view + 2, 0x90A8C8FF);
+                  c.drawTexture(RenderPipelines.GUI_TEXTURED, id, x, y, 0f, 0f, view, view, view, view);
+                  double k = view / (double) (size * scale);
+                  int cx = x + view / 2, cy = y + view / 2;
+                  for (Entity e : mc.world.getEntities()) {
+                      if (e == mc.player) continue;
+                      int ex = cx + (int) ((e.getX() - mc.player.getX()) * k);
+                      int ey = cy + (int) ((e.getZ() - mc.player.getZ()) * k);
+                      if (ex < x + 4 || ex > x + view - 4 || ey < y + 4 || ey > y + view - 4) continue;
+                      if (e instanceof PlayerEntity) {
+                          c.drawTexture(RenderPipelines.GUI_TEXTURED,
+                                  Identifier.ofVanilla("textures/entity/player/wide/steve.png"),
+                                  ex - 4, ey - 4, 8f, 8f, 8, 8, 8, 8, 64, 64);
+                          c.drawCenteredTextWithShadow(mc.textRenderer, e.getName(), ex, ey + 5, 0xFFFFFFFF);
+                      } else if (e instanceof Monster) {
+                          c.fill(ex - 1, ey - 1, ex + 2, ey + 2, 0xFFFF3030);
+                      } else if (e instanceof MobEntity) {
+                          c.fill(ex - 1, ey - 1, ex + 2, ey + 2, 0xFFFFE030);
+                      } else if (e instanceof ItemEntity) {
+                          c.fill(ex - 1, ey - 1, ex + 1, ey + 1, 0xFFFFFFFF);
+                      }
+                  }
+                  for (Config.Waypoint w : GlassTools.config.waypoints) {
+                      if (!Feature.WAYPOINT.on() || !w.dim.equals(Waypoints.dim())) continue;
+                      int wx = cx + (int) Math.max(-view / 2 + 3, Math.min(view / 2 - 3, (w.x - mc.player.getX()) * k));
+                      int wy = cy + (int) Math.max(-view / 2 + 3, Math.min(view / 2 - 3, (w.z - mc.player.getZ()) * k));
+                      Waypoints.diamond(c, wx, wy, 3, w.color);
+                  }
+                  var m = c.getMatrices();
+                  m.pushMatrix();
+                  m.translate(cx, cy);
+                  m.rotate((float) Math.toRadians(mc.player.getYaw() + 180));
+                  for (int i = 0; i < 9; i++) c.fill(-i / 2 - 1, i - 5, i / 2 + 1, i - 4, 0xFF40E0FF);
+                  m.popMatrix();
+                  c.drawCenteredTextWithShadow(mc.textRenderer, "N", cx, y + 2, 0xFFFFFFFF);
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/MenuScreen.java <<'EOF'
+          package id.glass.tools;
+
+          import net.minecraft.client.gui.Click;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.input.KeyInput;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.text.Text;
+          import org.lwjgl.glfw.GLFW;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class MenuScreen extends Screen {
+              private record Hit(int x, int y, int w, int h, Runnable action) {}
+
+              private final List<Hit> hits = new ArrayList<>();
+              private static Feature selected = Feature.SPEAR;
+              private KeyBinding waiting;
+              private int scroll;
+
+              public MenuScreen() {
+                  super(Text.literal("Glass Tools"));
+              }
+
+              @Override
+              public boolean shouldPause() {
+                  return false;
+              }
+
+              private void glass(DrawContext c, int x, int y, int w, int h, int color) {
+                  c.fill(x + 2, y, x + w - 2, y + h, color);
+                  c.fill(x, y + 2, x + 2, y + h - 2, color);
+                  c.fill(x + w - 2, y + 2, x + w, y + h - 2, color);
+                  c.fill(x + 3, y, x + w - 3, y + 1, 0x70FFFFFF);
+                  c.fill(x + 3, y + h - 1, x + w - 3, y + h, 0x25FFFFFF);
+              }
+
+              private void label(DrawContext c, String s, int x, int y, int color) {
+                  c.drawTextWithShadow(textRenderer, s, x, y, color);
+              }
+
+              private void button(DrawContext c, String s, int x, int y, int w, int mx, int my, Runnable action) {
+                  boolean hover = mx >= x && mx < x + w && my >= y && my < y + 16;
+                  glass(c, x, y, w, 16, hover ? 0x60FFFFFF : 0x30FFFFFF);
+                  c.drawCenteredTextWithShadow(textRenderer, s, x + w / 2, y + 4, 0xFFFFFFFF);
+                  hits.add(new Hit(x, y, w, 16, action));
+              }
+
+              @Override
+              public void render(DrawContext c, int mx, int my, float delta) {
+                  hits.clear();
+                  int w = Math.min(width - 16, 400), h = Math.min(height - 8, 214);
+                  int x = (width - w) / 2, y = (height - h) / 2;
+                  int left = 150;
+                  glass(c, x, y, w, h, 0x50A8C8FF);
+                  glass(c, x + 4, y + 4, left, h - 8, 0x60101828);
+                  glass(c, x + left + 8, y + 4, w - left - 12, h - 8, 0x60101828);
+
+                  int rowH = 16;
+                  int rows = Math.max(1, (h - 16) / rowH);
+                  scroll = Math.max(0, Math.min(scroll, Feature.values().length - rows));
+                  int row = y + 8;
+                  for (int i = scroll; i < Feature.values().length && i < scroll + rows; i++) {
+                      Feature f = Feature.values()[i];
+                      if (f == selected) glass(c, x + 6, row, left - 4, rowH - 1, 0x40FFFFFF);
+                      label(c, f.title, x + 12, row + 4, 0xFFFFFFFF);
+                      int sx = x + left - 28;
+                      glass(c, sx, row + 2, 26, rowH - 5, f.on() ? 0xC040D080 : 0x80606070);
+                      c.fill(sx + (f.on() ? 16 : 2), row + 4, sx + (f.on() ? 24 : 10), row + rowH - 5, 0xFFFFFFFF);
+                      hits.add(new Hit(sx, row, 26, rowH, () -> GlassTools.toggle(f)));
+                      hits.add(new Hit(x + 6, row, left - 36, rowH, () -> { selected = f; waiting = null; }));
+                      row += rowH;
+                  }
+
+                  int rx = x + left + 16, ry = y + 12, rw = w - left - 28;
+                  label(c, selected.title, rx, ry, 0xFF9FE8FF);
+                  label(c, textRenderer.trimToWidth(selected.info, rw), rx, ry + 12, 0xFFD0D8E8);
+                  ry += 28;
+
+                  for (var entry : GlassTools.KEYS.entrySet()) {
+                      if (entry.getValue() != selected) continue;
+                      KeyBinding k = entry.getKey();
+                      String name = waiting == k ? "Tekan tombol..."
+                              : Text.translatable(k.getId()).getString() + ": " + k.getBoundKeyLocalizedText().getString();
+                      button(c, name, rx, ry, rw, mx, my, () -> waiting = k);
+                      ry += 19;
+                  }
+
+                  Config cfg = GlassTools.config;
+                  int half = (rw - 4) / 2;
+                  Runnable open = switch (selected) {
+                      case CAPE -> () -> client.setScreen(new FileScreen(FileScreen.Kind.CAPE));
+                      case SKIN -> () -> client.setScreen(new FileScreen(FileScreen.Kind.SKIN));
+                      case MUSIC -> () -> client.setScreen(new FileScreen(FileScreen.Kind.MUSIC));
+                      case WAYPOINT -> () -> client.setScreen(new WorldScreens.Waypoint());
+                      case JEI -> () -> client.setScreen(new RecipeScreen());
+                      case MINIMAP -> () -> client.setScreen(new WorldScreens.Map());
+                      default -> null;
+                  };
+                  if (open != null) {
+                      button(c, "Buka " + selected.title, rx, ry, rw, mx, my, open);
+                      ry += 19;
+                  }
+                  if (selected == Feature.ARMOR) {
+                      String[] names = {"Helm", "Chestplate", "Legging", "Sepatu", "Player lain"};
+                      boolean[] on = {cfg.hideHead, cfg.hideChest, cfg.hideLegs, cfg.hideFeet, cfg.hideOthers};
+                      for (int i = 0; i < 5; i++) {
+                          int n = i;
+                          button(c, names[i] + ": " + (on[i] ? "disembunyikan" : "terlihat"), rx, ry, rw, mx, my, () -> {
+                              switch (n) {
+                                  case 0 -> cfg.hideHead ^= true;
+                                  case 1 -> cfg.hideChest ^= true;
+                                  case 2 -> cfg.hideLegs ^= true;
+                                  case 3 -> cfg.hideFeet ^= true;
+                                  default -> cfg.hideOthers ^= true;
+                              }
+                              cfg.save();
+                          });
+                          ry += 19;
+                      }
+                  }
+                  if (selected == Feature.MINIMAP) {
+                      button(c, "Ukuran: " + cfg.mapSize, rx, ry, rw, mx, my,
+                              () -> { cfg.mapSize = cfg.mapSize >= 128 ? 64 : cfg.mapSize + 16; cfg.save(); });
+                      ry += 19;
+                      String[] corners = {"Kiri atas", "Kanan atas", "Kiri bawah", "Kanan bawah"};
+                      for (int i = 0; i < 4; i++) {
+                          int n = i;
+                          button(c, corners[i], rx + i % 2 * (half + 4), ry + i / 2 * 19, half, mx, my, () -> {
+                              cfg.mapX = n % 2 == 0 ? 4 : -1;
+                              cfg.mapY = n < 2 ? 4 : height - cfg.mapSize - 4;
+                              cfg.save();
+                          });
+                      }
+                  }
+                  if (selected == Feature.LUNGE) {
+                      button(c, "Jeda elytra: " + cfg.lungeWait + " dtk", rx, ry, rw, mx, my,
+                              () -> { cfg.lungeWait = cfg.lungeWait % 5 + 1; cfg.save(); });
+                      ry += 19;
+                      button(c, "Jeda serang: " + cfg.attackDelay + " tick", rx, ry, rw, mx, my,
+                              () -> { cfg.attackDelay = cfg.attackDelay >= 30 ? 4 : cfg.attackDelay + 2; cfg.save(); });
+                  }
+                  if (selected == Feature.FPS) {
+                      label(c, "Posisi: " + cfg.hudX + ", " + cfg.hudY, rx, ry + 2, 0xFFFFFFFF);
+                      ry += 14;
+                      button(c, "Kiri", rx, ry, half, mx, my, () -> move(-10, 0));
+                      button(c, "Kanan", rx + half + 4, ry, half, mx, my, () -> move(10, 0));
+                      button(c, "Atas", rx, ry + 19, half, mx, my, () -> move(0, -10));
+                      button(c, "Bawah", rx + half + 4, ry + 19, half, mx, my, () -> move(0, 10));
+                  }
+              }
+
+              private void move(int dx, int dy) {
+                  Config cfg = GlassTools.config;
+                  cfg.hudX = Math.max(0, Math.min(width - 50, cfg.hudX + dx));
+                  cfg.hudY = Math.max(0, Math.min(height - 14, cfg.hudY + dy));
+                  cfg.save();
+              }
+
+              @Override
+              public boolean mouseScrolled(double mx, double my, double horizontal, double vertical) {
+                  scroll -= (int) Math.signum(vertical);
+                  return true;
+              }
+
+              @Override
+              public boolean mouseClicked(Click click, boolean doubled) {
+                  for (Hit hit : List.copyOf(hits)) {
+                      if (click.x() >= hit.x && click.x() < hit.x + hit.w
+                              && click.y() >= hit.y && click.y() < hit.y + hit.h) {
+                          hit.action.run();
+                          return true;
+                      }
+                  }
+                  return super.mouseClicked(click, doubled);
+              }
+
+              @Override
+              public boolean keyPressed(KeyInput input) {
+                  if (waiting != null) {
+                      if (input.key() != GLFW.GLFW_KEY_ESCAPE) {
+                          waiting.setBoundKey(InputUtil.fromKeyCode(input));
+                          KeyBinding.updateKeysByCode();
+                          client.options.write();
+                      }
+                      waiting = null;
+                      return true;
+                  }
+                  if (GlassTools.menuKey.matchesKey(input)) {
+                      close();
+                      return true;
+                  }
+                  return super.keyPressed(input);
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/Music.java <<'EOF'
+          package id.glass.tools;
+
+          import javazoom.jl.decoder.Bitstream;
+          import javazoom.jl.decoder.Decoder;
+          import javazoom.jl.decoder.Header;
+          import javazoom.jl.decoder.SampleBuffer;
+          import javax.sound.sampled.AudioFormat;
+          import javax.sound.sampled.AudioSystem;
+          import javax.sound.sampled.SourceDataLine;
+          import java.io.InputStream;
+          import java.nio.file.Files;
+          import java.util.concurrent.ConcurrentLinkedQueue;
+
+          public final class Music {
+              public static volatile String playing = "";
+              private static volatile int generation;
+              /** Sampel mono 48 kHz untuk Simple Voice Chat. */
+              public static final ConcurrentLinkedQueue<short[]> VOICE = new ConcurrentLinkedQueue<>();
+
+              public static void stop() {
+                  generation++;
+                  playing = "";
+                  VOICE.clear();
+              }
+
+              public static void play(String name) {
+                  stop();
+                  int mine = generation;
+                  playing = name;
+                  Thread t = new Thread(() -> run(name, mine), "glass-music");
+                  t.setDaemon(true);
+                  t.start();
+              }
+
+              private static void run(String name, int mine) {
+                  SourceDataLine line = null;
+                  short[] frame = new short[960];
+                  int filled = 0;
+                  double at = 0;
+                  try (InputStream in = Files.newInputStream(Cosmetics.dir("music").resolve(name))) {
+                      Bitstream stream = new Bitstream(in);
+                      Decoder decoder = new Decoder();
+                      Header header;
+                      while (mine == generation && (header = stream.readFrame()) != null) {
+                          SampleBuffer out = (SampleBuffer) decoder.decodeFrame(header, stream);
+                          int channels = out.getChannelCount(), rate = out.getSampleFrequency(), n = out.getBufferLength();
+                          if (line == null) {
+                              AudioFormat format = new AudioFormat(rate, 16, channels, true, false);
+                              line = AudioSystem.getSourceDataLine(format);
+                              line.open(format);
+                              line.start();
+                          }
+                          short[] pcm = out.getBuffer();
+                          byte[] bytes = new byte[n * 2];
+                          float volume = GlassTools.config.volume / 100f;
+                          for (int i = 0; i < n; i++) {
+                              short v = (short) (pcm[i] * volume);
+                              bytes[i * 2] = (byte) v;
+                              bytes[i * 2 + 1] = (byte) (v >> 8);
+                          }
+                          if (GlassTools.config.musicToVoice && VOICE.size() < 50) {
+                              int count = n / channels;
+                              for (; at < count; at += rate / 48000.0) {
+                                  frame[filled++] = (short) (pcm[(int) at * channels] * volume);
+                                  if (filled == 960) {
+                                      VOICE.add(frame);
+                                      frame = new short[960];
+                                      filled = 0;
+                                  }
+                              }
+                              at -= count;
+                          }
+                          line.write(bytes, 0, bytes.length);
+                          stream.closeFrame();
+                      }
+                      if (line != null && mine == generation) line.drain();
+                  } catch (Exception e) {
+                      System.err.println("GlassTools musik: " + e);
+                  } finally {
+                      if (line != null) line.close();
+                      if (mine == generation) playing = "";
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/RecipeScreen.java <<'EOF'
+          package id.glass.tools;
+
+          import com.google.gson.JsonArray;
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.widget.TextFieldWidget;
+          import net.minecraft.item.Item;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.item.Items;
+          import net.minecraft.registry.Registries;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Identifier;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Map;
+
+          /** Penampil resep vanilla (dibaca dari jar game), jalan juga di server. */
+          public class RecipeScreen extends GlassScreen {
+              private record Recipe(String type, ItemStack[] grid, ItemStack result) {}
+
+              private static Map<Item, List<Recipe>> recipes;
+              private TextFieldWidget search;
+              private Item chosen;
+              private int page;
+
+              public RecipeScreen() {
+                  super("Resep");
+              }
+
+              private static Path data(String path) {
+                  return FabricLoader.getInstance().getModContainer("minecraft").orElseThrow()
+                          .findPath("data/minecraft/" + path).orElse(null);
+              }
+
+              private static ItemStack stack(JsonElement e, int depth) {
+                  if (e == null || depth > 5) return ItemStack.EMPTY;
+                  if (e.isJsonArray()) return stack(e.getAsJsonArray().get(0), depth + 1);
+                  String s = e.getAsString();
+                  if (s.startsWith("#")) {
+                      Path tag = data("tags/item/" + s.substring(s.indexOf(':') + 1) + ".json");
+                      if (tag == null) return ItemStack.EMPTY;
+                      try {
+                          return stack(JsonParser.parseString(Files.readString(tag)).getAsJsonObject()
+                                  .getAsJsonArray("values"), depth + 1);
+                      } catch (Exception ex) {
+                          return ItemStack.EMPTY;
+                      }
+                  }
+                  return new ItemStack(Registries.ITEM.get(Identifier.of(s)));
+              }
+
+              private static void load() {
+                  recipes = new HashMap<>();
+                  Path dir = data("recipe");
+                  if (dir == null) return;
+                  try (var files = Files.walk(dir)) {
+                      files.filter(p -> p.toString().endsWith(".json")).forEach(RecipeScreen::read);
+                  } catch (Exception e) {
+                      System.err.println("GlassTools resep: " + e);
+                  }
+              }
+
+              private static void read(Path file) {
+                  try {
+                      JsonObject o = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+                      if (!o.has("result")) return;
+                      JsonElement r = o.get("result");
+                      ItemStack result = stack(r.isJsonObject() ? r.getAsJsonObject().get("id") : r, 0);
+                      if (r.isJsonObject() && r.getAsJsonObject().has("count"))
+                          result.setCount(r.getAsJsonObject().get("count").getAsInt());
+                      ItemStack[] grid = new ItemStack[9];
+                      java.util.Arrays.fill(grid, ItemStack.EMPTY);
+                      if (o.has("pattern")) {
+                          JsonArray rows = o.getAsJsonArray("pattern");
+                          JsonObject key = o.getAsJsonObject("key");
+                          for (int y = 0; y < rows.size(); y++) {
+                              String row = rows.get(y).getAsString();
+                              for (int x = 0; x < row.length(); x++)
+                                  grid[y * 3 + x] = stack(key.get(String.valueOf(row.charAt(x))), 0);
+                          }
+                      } else if (o.has("ingredients")) {
+                          JsonArray list = o.getAsJsonArray("ingredients");
+                          for (int i = 0; i < Math.min(9, list.size()); i++) grid[i] = stack(list.get(i), 0);
+                      } else {
+                          int i = 0;
+                          for (String k : new String[]{"ingredient", "template", "base", "addition", "input", "material"})
+                              if (o.has(k)) grid[i++] = stack(o.get(k), 0);
+                      }
+                      String type = o.get("type").getAsString().replace("minecraft:", "");
+                      recipes.computeIfAbsent(result.getItem(), k -> new ArrayList<>()).add(new Recipe(type, grid, result));
+                  } catch (Exception e) {
+                      System.err.println("GlassTools resep " + file + ": " + e);
+                  }
+              }
+
+              @Override
+              protected void init() {
+                  if (recipes == null) load();
+                  search = new TextFieldWidget(textRenderer, 12, 12, 140, 16, Text.literal("cari"));
+                  search.setPlaceholder(Text.literal("Cari item..."));
+                  search.setChangedListener(s -> scroll = 0);
+                  addDrawableChild(search);
+              }
+
+              private void slot(DrawContext c, ItemStack s, int x, int y, int mx, int my) {
+                  glass(c, x, y, 18, 18, 0x40FFFFFF);
+                  if (s.isEmpty()) return;
+                  c.drawItem(s, x + 1, y + 1);
+                  c.drawStackOverlay(textRenderer, s, x + 1, y + 1);
+                  hit(x, y, 18, 18, () -> { chosen = s.getItem(); page = 0; });
+                  if (mx >= x && mx < x + 18 && my >= y && my < y + 18) label(c, s.getName().getString(), 12, height - 14, 0xFFFFFFFF);
+              }
+
+              @Override
+              protected void draw(DrawContext c, int mx, int my) {
+                  glass(c, 8, 8, width - 16, height - 16, 0x50101828);
+                  String q = search.getText().toLowerCase();
+                  List<Item> items = Registries.ITEM.stream().filter(i -> i != Items.AIR
+                          && (Registries.ITEM.getId(i).getPath().contains(q.replace(' ', '_'))
+                          || new ItemStack(i).getName().getString().toLowerCase().contains(q))).toList();
+                  int cols = Math.max(1, (width - 180) / 18), rows = Math.max(1, (height - 34) / 18);
+                  scroll = Math.min(scroll, Math.max(0, (items.size() + cols - 1) / cols - rows));
+                  for (int n = 0; n < cols * rows && scroll * cols + n < items.size(); n++)
+                      slot(c, new ItemStack(items.get(scroll * cols + n)), 164 + n % cols * 18, 12 + n / cols * 18, mx, my);
+                  if (chosen == null) return;
+                  List<Recipe> list = recipes.getOrDefault(chosen, List.of());
+                  if (list.isEmpty()) {
+                      label(c, "Tidak ada resep", 14, 40, 0xFFB0B8C8);
+                      return;
+                  }
+                  Recipe r = list.get(page % list.size());
+                  label(c, textRenderer.trimToWidth(r.type, 140), 14, 36, 0xFF9FE8FF);
+                  for (int i = 0; i < 9; i++) slot(c, r.grid[i], 14 + i % 3 * 19, 50 + i / 3 * 19, mx, my);
+                  label(c, "->", 76, 73, 0xFFFFFFFF);
+                  slot(c, r.result, 94, 69, mx, my);
+                  button(c, "Resep " + (page % list.size() + 1) + "/" + list.size(), 14, 112, 98, mx, my, () -> page++);
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/Swaps.java <<'EOF'
+          package id.glass.tools;
+
+          import id.glass.tools.mixin.ClientInvoker;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.entity.EquipmentSlot;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.network.packet.c2s.play.ClientCommandC2SPacket;
+          import net.minecraft.registry.Registries;
+          import net.minecraft.screen.slot.SlotActionType;
+          import net.minecraft.text.Text;
+          import java.util.function.Predicate;
+
+          public final class Swaps {
+              private static final MinecraftClient mc = MinecraftClient.getInstance();
+              private static int step = 0, timer = 0;
+
+              static String id(ItemStack s) {
+                  return Registries.ITEM.getId(s.getItem()).getPath();
+              }
+
+              static Predicate<ItemStack> ends(String suffix) {
+                  return s -> id(s).endsWith(suffix);
+              }
+
+              static void msg(String text) {
+                  if (mc.player != null) mc.player.sendMessage(Text.literal(text), true);
+              }
+
+              private static void click(int slot, int hotbar) {
+                  mc.interactionManager.clickSlot(mc.player.playerScreenHandler.syncId, slot, hotbar,
+                          SlotActionType.SWAP, mc.player);
+              }
+
+              /** Pegang item pertama yang cocok. Mulai cari setelah slot "after" agar bisa berputar. */
+              static boolean hold(Predicate<ItemStack> want, int after) {
+                  var inv = mc.player.getInventory();
+                  for (int n = 1; n <= 36; n++) {
+                      int i = (after + n + 36) % 36;
+                      ItemStack s = inv.getStack(i);
+                      if (s.isEmpty() || !want.test(s)) continue;
+                      if (i < 9) inv.setSelectedSlot(i);
+                      else click(i, inv.getSelectedSlot());
+                      return true;
+                  }
+                  return false;
+              }
+
+              static boolean wear(Predicate<ItemStack> want) {
+                  ClientPlayerEntity p = mc.player;
+                  if (want.test(p.getEquippedStack(EquipmentSlot.CHEST))) return true;
+                  var inv = p.getInventory();
+                  for (int i = 0; i < 36; i++) {
+                      ItemStack s = inv.getStack(i);
+                      if (s.isEmpty() || !want.test(s)) continue;
+                      if (i < 9) {
+                          click(6, i);
+                      } else {
+                          int sel = inv.getSelectedSlot();
+                          click(i, sel);
+                          click(6, sel);
+                          click(i, sel);
+                      }
+                      return true;
+                  }
+                  return false;
+              }
+
+              public static void spear() {
+                  if (!hold(ends("_spear"), -1)) msg("Tidak ada spear");
+              }
+
+              public static void elytra() {
+                  boolean wearing = id(mc.player.getEquippedStack(EquipmentSlot.CHEST)).equals("elytra");
+                  Predicate<ItemStack> want = wearing ? ends("_chestplate") : s -> id(s).equals("elytra");
+                  if (!wear(want)) msg(wearing ? "Tidak ada chestplate" : "Tidak ada elytra");
+              }
+
+              public static void maceOrSword() {
+                  boolean mace = id(mc.player.getMainHandStack()).equals("mace");
+                  Predicate<ItemStack> want = mace ? ends("_sword") : s -> id(s).equals("mace");
+                  if (!hold(want, -1)) msg(mace ? "Tidak ada sword" : "Tidak ada mace");
+              }
+
+              public static void axe() {
+                  if (!hold(ends("_axe"), -1)) msg("Tidak ada axe");
+              }
+
+              public static void nextMace() {
+                  var inv = mc.player.getInventory();
+                  int sel = inv.getSelectedSlot();
+                  boolean holding = id(mc.player.getMainHandStack()).equals("mace");
+                  if (!holding) {
+                      if (!hold(s -> id(s).equals("mace"), -1)) msg("Tidak ada mace");
+                      return;
+                  }
+                  // cari mace lain selain yang sedang dipegang
+                  for (int n = 1; n < 36; n++) {
+                      int i = (sel + n) % 36;
+                      if (!id(inv.getStack(i)).equals("mace")) continue;
+                      if (i < 9) inv.setSelectedSlot(i);
+                      else click(i, sel);
+                      return;
+                  }
+                  msg("Tidak ada mace lain");
+              }
+
+              public static void startLunge() {
+                  if (step != 0) return;
+                  if (!wear(ends("_chestplate"))) { msg("Tidak ada chestplate"); return; }
+                  if (!hold(ends("_spear"), -1)) { msg("Tidak ada spear"); return; }
+                  step = 1;
+                  timer = GlassTools.config.attackDelay;
+              }
+
+              public static void tick() {
+                  if (step == 0) return;
+                  if (mc.player == null || !mc.player.isAlive() || mc.currentScreen != null) { step = 0; return; }
+                  if (--timer > 0) return;
+                  ClientPlayerEntity p = mc.player;
+                  switch (step) {
+                      case 1 -> {
+                          ((ClientInvoker) mc).glass$attack();
+                          step = 2;
+                          timer = GlassTools.config.lungeWait * 20;
+                      }
+                      case 2 -> {
+                          if (!wear(s -> id(s).equals("elytra"))) { msg("Tidak ada elytra"); step = 0; return; }
+                          if (p.isOnGround()) p.jump();
+                          step = 3;
+                          timer = 6;
+                      }
+                      default -> {
+                          if (!p.isOnGround() && !p.isGliding()) {
+                              p.startGliding();
+                              mc.getNetworkHandler().sendPacket(
+                                      new ClientCommandC2SPacket(p, ClientCommandC2SPacket.Mode.START_FALL_FLYING));
+                          }
+                          step = 0;
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/VoicePlugin.java <<'EOF'
+          package id.glass.tools;
+
+          import de.maxhenkel.voicechat.api.VoicechatPlugin;
+          import de.maxhenkel.voicechat.api.events.EventRegistration;
+          import de.maxhenkel.voicechat.api.events.MergeClientSoundEvent;
+
+          public class VoicePlugin implements VoicechatPlugin {
+              @Override
+              public String getPluginId() {
+                  return "glasstools";
+              }
+
+              @Override
+              public void registerEvents(EventRegistration registration) {
+                  registration.registerEvent(MergeClientSoundEvent.class, event -> {
+                      short[] frame = Music.VOICE.poll();
+                      if (frame != null) event.mergeAudio(frame);
+                  });
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/Waypoints.java <<'EOF'
+          package id.glass.tools;
+
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.util.math.Vec3d;
+
+          public final class Waypoints {
+              public static String dim() {
+                  return MinecraftClient.getInstance().world.getRegistryKey().getValue().toString();
+              }
+
+              public static void add() {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  var list = GlassTools.config.waypoints;
+                  Config.Waypoint w = new Config.Waypoint();
+                  w.name = "Titik " + (list.size() + 1);
+                  w.x = mc.player.getBlockX();
+                  w.y = mc.player.getBlockY();
+                  w.z = mc.player.getBlockZ();
+                  w.dim = dim();
+                  w.color = GlassTools.rainbow(list.size() * 0.17f);
+                  list.add(w);
+                  GlassTools.config.save();
+                  Swaps.msg(w.name + " disimpan");
+              }
+
+              public static void diamond(DrawContext c, int x, int y, int r, int color) {
+                  for (int i = -r; i <= r; i++) c.fill(x - (r - Math.abs(i)), y + i, x + r - Math.abs(i) + 1, y + i + 1, color);
+              }
+
+              /** Proyeksikan titik dunia ke layar berdasarkan arah kamera. */
+              public static void hud(DrawContext c, float tick) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  Vec3d eye = Freecam.active ? Freecam.pos : mc.player.getCameraPosVec(tick);
+                  double yaw = Math.toRadians(mc.gameRenderer.getCamera().getYaw());
+                  double pitch = Math.toRadians(mc.gameRenderer.getCamera().getPitch());
+                  int sw = c.getScaledWindowWidth(), sh = c.getScaledWindowHeight();
+                  double focal = sh / 2.0 / Math.tan(Math.toRadians(mc.options.getFov().getValue()) / 2);
+                  for (Config.Waypoint w : GlassTools.config.waypoints) {
+                      if (!w.dim.equals(dim())) continue;
+                      double dx = w.x + 0.5 - eye.x, dy = w.y + 1 - eye.y, dz = w.z + 0.5 - eye.z;
+                      double side = -dx * Math.cos(yaw) - dz * Math.sin(yaw);
+                      double flat = -dx * Math.sin(yaw) + dz * Math.cos(yaw);
+                      double depth = flat * Math.cos(pitch) - dy * Math.sin(pitch);
+                      double up = dy * Math.cos(pitch) + flat * Math.sin(pitch);
+                      if (depth < 0.1) continue;
+                      int x = (int) (sw / 2 + side * focal / depth), y = (int) (sh / 2 - up * focal / depth);
+                      if (x < 0 || x > sw || y < 0 || y > sh) continue;
+                      diamond(c, x, y, 5, w.color);
+                      String label = w.name + " " + (int) Math.sqrt(dx * dx + dy * dy + dz * dz) + "m";
+                      c.drawCenteredTextWithShadow(mc.textRenderer, label, x, y - 16, w.color);
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/WorldScreens.java <<'EOF'
+          package id.glass.tools;
+
+          import net.minecraft.client.gui.DrawContext;
+
+          public final class WorldScreens {
+              public static class Waypoint extends GlassScreen {
+                  private static final String[] DIMS = {"minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"};
+                  private static final String[] NAMES = {"Overworld", "Nether", "The End"};
+                  private String tab;
+
+                  public Waypoint() {
+                      super("Waypoint");
+                  }
+
+                  @Override
+                  protected void draw(DrawContext c, int mx, int my) {
+                      if (tab == null) tab = Waypoints.dim();
+                      var list = GlassTools.config.waypoints.stream().filter(p -> p.dim.equals(tab)).toList();
+                      glass(c, 8, 8, width - 16, height - 16, 0x70101828);
+                      button(c, "+ Tambah di sini", 16, 14, 110, mx, my, () -> {
+                          Waypoints.add();
+                          tab = Waypoints.dim();
+                          scroll = 0;
+                      });
+                      label(c, "R G B: ubah warna, X: hapus", 134, 18, 0xFFB0B8C8);
+                      int tabWidth = (width - 40) / 3;
+                      for (int i = 0; i < 3; i++) {
+                          int n = i;
+                          String name = (DIMS[i].equals(tab) ? "> " : "") + NAMES[i];
+                          button(c, name, 16 + i * (tabWidth + 4), 34, tabWidth, mx, my, () -> {
+                              tab = DIMS[n];
+                              scroll = 0;
+                          });
+                      }
+                      if (list.isEmpty()) label(c, "Belum ada waypoint di dimensi ini", 16, 60, 0xFFB0B8C8);
+                      int rows = Math.max(1, (height - 68) / 18);
+                      scroll = Math.min(scroll, Math.max(0, list.size() - rows));
+                      int y = 56;
+                      for (int i = scroll; i < list.size() && i < scroll + rows; i++, y += 18) {
+                          Config.Waypoint w = list.get(i);
+                          label(c, w.name + "  " + w.x + " " + w.y + " " + w.z, 16, y + 4, w.color);
+                          int x = width - 96;
+                          for (int shift = 16; shift >= 0; shift -= 8) {
+                              int s = shift;
+                              button(c, shift == 16 ? "R" : shift == 8 ? "G" : "B", x, y, 18, mx, my, () -> {
+                                  int v = ((w.color >> s & 255) + 51) % 306;
+                                  w.color = w.color & ~(255 << s) | Math.min(v, 255) << s;
+                                  GlassTools.config.save();
+                              });
+                              x += 20;
+                          }
+                          button(c, "X", x + 4, y, 18, mx, my, () -> {
+                              GlassTools.config.waypoints.remove(w);
+                              GlassTools.config.save();
+                          });
+                      }
+                  }
+              }
+
+              public static class Map extends GlassScreen {
+                  private static final MapView VIEW = new MapView("full", 256);
+                  private int zoom = 1;
+
+                  public Map() {
+                      super("Peta");
+                  }
+
+                  @Override
+                  protected void draw(DrawContext c, int mx, int my) {
+                      int view = Math.min(width, height) - 16;
+                      VIEW.draw(c, (width - view) / 2, 8, view, zoom);
+                      button(c, "Zoom +", 8, 8, 56, mx, my, () -> zoom = Math.max(1, zoom / 2));
+                      button(c, "Zoom -", 8, 28, 56, mx, my, () -> zoom = Math.min(4, zoom * 2));
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/mixin/ArmorMixin.java <<'EOF'
+          package id.glass.tools.mixin;
+
+          import id.glass.tools.Config;
+          import id.glass.tools.Feature;
+          import id.glass.tools.GlassTools;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.render.command.OrderedRenderCommandQueue;
+          import net.minecraft.client.render.entity.feature.ArmorFeatureRenderer;
+          import net.minecraft.client.render.entity.state.BipedEntityRenderState;
+          import net.minecraft.client.render.entity.state.PlayerEntityRenderState;
+          import net.minecraft.client.util.math.MatrixStack;
+          import net.minecraft.entity.EquipmentSlot;
+          import net.minecraft.item.ItemStack;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(ArmorFeatureRenderer.class)
+          public class ArmorMixin {
+              @Inject(method = "renderArmor", at = @At("HEAD"), cancellable = true)
+              private void glass$hide(MatrixStack matrices, OrderedRenderCommandQueue queue, ItemStack stack,
+                                      EquipmentSlot slot, int light, BipedEntityRenderState state, CallbackInfo ci) {
+                  var player = MinecraftClient.getInstance().player;
+                  if (!Feature.ARMOR.on() || player == null || !(state instanceof PlayerEntityRenderState p)) return;
+                  Config c = GlassTools.config;
+                  if (p.id != player.getId() && !c.hideOthers) return;
+                  boolean hide = switch (slot) {
+                      case HEAD -> c.hideHead;
+                      case CHEST -> c.hideChest;
+                      case LEGS -> c.hideLegs;
+                      case FEET -> c.hideFeet;
+                      default -> false;
+                  };
+                  if (hide) ci.cancel();
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/mixin/CameraMixin.java <<'EOF'
+          package id.glass.tools.mixin;
+
+          import id.glass.tools.Freecam;
+          import id.glass.tools.GlassTools;
+          import net.minecraft.client.render.Camera;
+          import net.minecraft.util.math.Vec3d;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.Shadow;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.ModifyArgs;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+          import org.spongepowered.asm.mixin.injection.invoke.arg.Args;
+
+          @Mixin(Camera.class)
+          public abstract class CameraMixin {
+              @Shadow
+              protected abstract void setPos(Vec3d pos);
+
+              @ModifyArgs(method = "update", at = @At(value = "INVOKE",
+                      target = "Lnet/minecraft/client/render/Camera;setRotation(FF)V"))
+              private void glass$look(Args args) {
+                  if (GlassTools.freelook || Freecam.active) {
+                      args.set(0, GlassTools.lookYaw);
+                      args.set(1, GlassTools.lookPitch);
+                  }
+              }
+
+              @Inject(method = "update", at = @At("TAIL"))
+              private void glass$freecam(CallbackInfo ci) {
+                  if (Freecam.active) setPos(Freecam.move());
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/mixin/ClientInvoker.java <<'EOF'
+          package id.glass.tools.mixin;
+
+          import net.minecraft.client.MinecraftClient;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.gen.Invoker;
+
+          @Mixin(MinecraftClient.class)
+          public interface ClientInvoker {
+              @Invoker("doAttack")
+              boolean glass$attack();
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/mixin/EntityMixin.java <<'EOF'
+          package id.glass.tools.mixin;
+
+          import id.glass.tools.GlassTools;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.util.math.MathHelper;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(Entity.class)
+          public class EntityMixin {
+              @Inject(method = "changeLookDirection", at = @At("HEAD"), cancellable = true)
+              private void glass$freelook(double dx, double dy, CallbackInfo ci) {
+                  if ((GlassTools.freelook || id.glass.tools.Freecam.active) && (Object) this == MinecraftClient.getInstance().player) {
+                      GlassTools.lookYaw += (float) dx * 0.15f;
+                      GlassTools.lookPitch = MathHelper.clamp(GlassTools.lookPitch + (float) dy * 0.15f, -90f, 90f);
+                      ci.cancel();
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/mixin/FogMixin.java <<'EOF'
+          package id.glass.tools.mixin;
+
+          import id.glass.tools.Feature;
+          import net.minecraft.client.render.fog.FogRenderer;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.ModifyArgs;
+          import org.spongepowered.asm.mixin.injection.invoke.arg.Args;
+
+          @Mixin(FogRenderer.class)
+          public class FogMixin {
+              @ModifyArgs(method = "applyFog*", at = @At(value = "INVOKE",
+                      target = "Lnet/minecraft/client/render/fog/FogRenderer;applyFog(Ljava/nio/ByteBuffer;ILorg/joml/Vector4f;FFFFFF)V"))
+              private void glass$clear(Args args) {
+                  if (!Feature.CLEARFOG.on()) return;
+                  for (int i = 3; i <= 8; i++) args.set(i, i % 2 == 0 && i < 7 ? 2.0e7f : 1.0e7f);
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/mixin/KeyboardMixin.java <<'EOF'
+          package id.glass.tools.mixin;
+
+          import id.glass.tools.Freecam;
+          import net.minecraft.client.input.Input;
+          import net.minecraft.client.input.KeyboardInput;
+          import net.minecraft.util.PlayerInput;
+          import net.minecraft.util.math.Vec2f;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(KeyboardInput.class)
+          public class KeyboardMixin extends Input {
+              @Inject(method = "tick", at = @At("TAIL"))
+              private void glass$stop(CallbackInfo ci) {
+                  if (Freecam.active) {
+                      playerInput = PlayerInput.DEFAULT;
+                      movementVector = Vec2f.ZERO;
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/mixin/MerchantAccessor.java <<'EOF'
+          package id.glass.tools.mixin;
+
+          import net.minecraft.client.gui.screen.ingame.MerchantScreen;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.gen.Accessor;
+
+          @Mixin(MerchantScreen.class)
+          public interface MerchantAccessor {
+              @Accessor("selectedIndex")
+              int glass$index();
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/mixin/OutlineMixin.java <<'EOF'
+          package id.glass.tools.mixin;
+
+          import id.glass.tools.Feature;
+          import id.glass.tools.GlassTools;
+          import net.minecraft.client.render.WorldRenderer;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.ModifyVariable;
+
+          @Mixin(WorldRenderer.class)
+          public class OutlineMixin {
+              @ModifyVariable(method = "drawBlockOutline", at = @At("HEAD"), argsOnly = true, ordinal = 0)
+              private int glass$rainbow(int color) {
+                  return Feature.OUTLINE.on() ? GlassTools.rainbow(0f) : color;
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/mixin/SkinMixin.java <<'EOF'
+          package id.glass.tools.mixin;
+
+          import id.glass.tools.Cosmetics;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.network.AbstractClientPlayerEntity;
+          import net.minecraft.entity.player.SkinTextures;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          @Mixin(AbstractClientPlayerEntity.class)
+          public class SkinMixin {
+              @Inject(method = "getSkin", at = @At("RETURN"), cancellable = true)
+              private void glass$skin(CallbackInfoReturnable<SkinTextures> cir) {
+                  if ((Object) this == MinecraftClient.getInstance().player) {
+                      cir.setReturnValue(Cosmetics.apply(cir.getReturnValue()));
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/glass/tools/mixin/TargetMixin.java <<'EOF'
+          package id.glass.tools.mixin;
+
+          import id.glass.tools.Freecam;
+          import net.minecraft.client.render.GameRenderer;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(GameRenderer.class)
+          public class TargetMixin {
+              @Inject(method = "updateCrosshairTarget", at = @At("TAIL"))
+              private void glass$target(float tickProgress, CallbackInfo ci) {
+                  if (Freecam.active) Freecam.target();
+              }
+          }
+          EOF
+
+          cat > src/main/resources/assets/glasstools/lang/en_us.json <<'EOF'
+          {
+           "key.category.glasstools.main": "Glass Tools",
+           "key.glasstools.menu": "Menu",
+           "key.glasstools.spear": "Spear",
+           "key.glasstools.elytra": "Elytra",
+           "key.glasstools.mace": "Mace/Sword",
+           "key.glasstools.axe": "Axe",
+           "key.glasstools.nextmace": "Mace lain",
+           "key.glasstools.lunge": "Lunge",
+           "key.glasstools.freelook": "Freelook",
+           "key.glasstools.fullbright": "Fullbright",
+           "key.glasstools.freecam": "Freecam",
+           "key.glasstools.jei": "Resep",
+           "key.glasstools.map": "Peta besar",
+           "key.glasstools.waypoint": "Tambah waypoint"
+          }
+          EOF
+
+          cat > src/main/resources/fabric.mod.json <<EOF
+          {
+            "schemaVersion": 1,
+            "id": "glasstools",
+            "version": "0.1.0+$MC",
+            "name": "Glass Tools",
+            "environment": "client",
+            "entrypoints": { "client": ["id.glass.tools.GlassTools"], "voicechat": ["id.glass.tools.VoicePlugin"] },
+            "mixins": ["glasstools.mixins.json"],
+            "depends": { "fabricloader": ">=0.18.0", "minecraft": "$MC", "fabric-api": "*", "java": ">=21" }
+          }
+          EOF
+
+          cat > src/main/resources/glasstools.mixins.json <<'EOF'
+          {
+            "required": true,
+            "package": "id.glass.tools.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["CameraMixin", "EntityMixin", "ClientInvoker", "MerchantAccessor", "KeyboardMixin", "TargetMixin", "FogMixin", "ArmorMixin", "OutlineMixin", "SkinMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          EOF
+
+
+      - name: Build
+        run: gradle build --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glasstools-${{ matrix.mc }}
+          path: build/libs/*.jar
